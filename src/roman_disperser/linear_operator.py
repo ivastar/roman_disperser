@@ -44,6 +44,7 @@ window is an exact crop of the full-frame image (light falling outside the
 window is dropped, as at the detector edge).
 """
 
+import functools
 from typing import NamedTuple
 
 import jax
@@ -147,12 +148,15 @@ def star_stack(order, x, y, psf_spatial="linear"):
                                              method=psf_spatial)
 
 
-def galaxy_stack(order, x, y, image, psf_spatial="linear"):
-    """Phase-binned warped+convolved galaxy stack [os, os, N_grid, n, n]."""
+def galaxy_stack(order, x, y, image, psf_spatial="linear", convolve=True):
+    """Phase-binned warped+convolved galaxy stack [os, os, N_grid, n, n]
+    (warped only with ``convolve=False``, for images that already contain a
+    PSF; see ``galaxy_disperser.prepare_galaxy_images``)."""
     psf, opt = _payloads(order)
     os_ = psf['oversample']
     conv, _, _, _ = galaxy_disperser.prepare_galaxy_images(
-        opt, psf, image, x, y, 1.0 / os_, 1.0 / os_, psf_spatial=psf_spatial)
+        opt, psf, image, x, y, 1.0 / os_, 1.0 / os_, psf_spatial=psf_spatial,
+        convolve=convolve)
     return star_disperser.bin_stack_phases(conv, os_)
 
 
@@ -187,6 +191,55 @@ def _deposit_one(order, binned, stamp_shape, xd, yd, spectrum, out, window,
         binned, stamp_shape, psf['wavelengths'], order.wl_deposit, counts,
         xd - window[1], yd - window[0], out,
         oversample=psf['oversample'], chunk_size=chunk_size, deposit=deposit)
+
+
+COLUMN_WINDOW_ROUND = 32     # px; per-source column windows are rounded up to it
+
+
+@functools.partial(jax.jit, static_argnames=(
+    "static", "rebin", "kind", "stamp_shape", "shape", "convolve", "dlam",
+    "chunk", "deposit", "psf_spatial"))
+def _columns_batch(c, unit, rows, origins, *, static, rebin, kind, stamp_shape,
+                   shape, convolve, dlam, chunk, deposit, psf_spatial):
+    """Per-source column windows ``[batch, n_par, ny, nx]`` for one order:
+    each source of ``rows`` rendered for each spectrum of ``unit``
+    ``[n_par, N_wl]`` into the window at ``origins`` ``[batch, 2]`` (0-indexed
+    y0, x0). Module level, so one compile serves every operator with the
+    same static setup and shapes."""
+    order = OrderSetup(c[0], static, c[1], c[2], rebin)
+
+    def one(row, origin):
+        if kind == "star":
+            x, y = row
+            binned = star_stack(order, x, y, psf_spatial)
+        else:
+            x, y, image = row
+            binned = galaxy_stack(order, x, y, image, psf_spatial, convolve)
+        xd, yd = dispersed_positions(order, x, y)
+        window = (origin[0], origin[1])
+
+        def node(spec):
+            return _deposit_one(order, binned, stamp_shape, xd, yd, spec,
+                                jnp.zeros(shape, jnp.float32), window, dlam,
+                                chunk, deposit)
+        return jax.lax.map(node, unit)
+
+    return jax.lax.map(lambda a: one(a[0], a[1]), (rows, origins))
+
+
+class Columns(NamedTuple):
+    """Sparse matrix ``A`` of a :class:`SceneOperator` (COO, float32).
+
+    ``A[rows[k], cols[k]] = vals[k]`` (duplicate entries add). Rows are
+    pixels of the full SCA, ``y * nx + x`` with 0-indexed array (y, x);
+    columns are ``source * n_par + parameter``, sources in ``theta`` order.
+    ``A @ theta.ravel()`` is ``SceneOperator.forward(theta)`` on the full SCA
+    (flattened), up to the dropped entries below ``threshold``.
+    """
+    rows: np.ndarray       # [n_entries] int32
+    cols: np.ndarray       # [n_entries] int32
+    vals: np.ndarray       # [n_entries] float32
+    shape: tuple           # (ny * nx of the SCA, n_sources * n_par)
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +296,12 @@ class SceneOperator:
     sersic_warp : {"analytic", "splat"}
         How :meth:`model_fn` applies the dispersion warp to Sérsic
         parameters (see there).
+    convolve_galaxies : bool
+        Convolve ``galaxy_images`` with the grism PSF (default). ``False``
+        for images that already contain a PSF, e.g. direct-image cutouts:
+        they are warped by the trace Jacobian but not convolved again.
+        Galaxies rendered from Sérsic parameters by :meth:`model_fn` have
+        no PSF and are always convolved.
 
     Sources are ordered stars first, then galaxies, in ``theta``.
     """
@@ -252,7 +311,7 @@ class SceneOperator:
                  flux_unit=1e-17, precompute=True, checkpoint=True,
                  deposit="interp", chunk_size=2000, psf_spatial="linear",
                  galaxy_npix=None, sersic_subsample=1,
-                 sersic_warp="analytic"):
+                 sersic_warp="analytic", convolve_galaxies=True):
         self.orders = dict(orders)
         self.order_keys = tuple(sorted(self.orders))
         self.wavelengths = jnp.asarray(wavelengths, jnp.float32)
@@ -284,6 +343,7 @@ class SceneOperator:
             raise ValueError(f"sersic_warp must be 'analytic' or 'splat', "
                              f"got {sersic_warp!r}")
         self.sersic_warp = sersic_warp
+        self.convolve_galaxies = bool(convolve_galaxies)
         self.window = tuple(int(v) for v in (window or FULL_SCA))
         self.shape = self.window[2:]
         self.basis = basis
@@ -305,13 +365,17 @@ class SceneOperator:
 
     # -- constants ----------------------------------------------------------
 
-    def _stamp_shapes(self, key):
+    def _stamp_shapes(self, key, convolve=True):
+        """Oversampled stamp shapes (star, galaxy); the galaxy stamp is the
+        image convolved with the PSF, or the image itself without
+        ``convolve``."""
         psf_grid = self.orders[key].arrays[0]['psf_grid']
         s = psf_grid.shape[-2:]
         star = (int(s[0]), int(s[1]))
         if self.n_gal:
             npix = (self.galaxy_npix, self.galaxy_npix)
-            gal = (int(npix[0]) + star[0] - 1, int(npix[1]) + star[1] - 1)
+            gal = ((int(npix[0]) + star[0] - 1, int(npix[1]) + star[1] - 1)
+                   if convolve else (int(npix[0]), int(npix[1])))
         else:
             gal = None
         return star, gal
@@ -344,7 +408,8 @@ class SceneOperator:
         if self.n_gal:
             f = jax.jit(lambda c, xy, im: jax.lax.map(
                 lambda a, o=self._order(k, c):
-                (galaxy_stack(o, a[0][0], a[0][1], a[1], self.psf_spatial),) +
+                (galaxy_stack(o, a[0][0], a[0][1], a[1], self.psf_spatial,
+                              self.convolve_galaxies),) +
                 dispersed_positions(o, a[0][0], a[0][1]), (xy, im)))
             out["gal"] = f(c, self.galaxy_xy, self.galaxy_images)
         return out
@@ -356,7 +421,8 @@ class SceneOperator:
         s = self.basis(theta) if self.basis is not None else theta
         return s * self.flux_unit
 
-    def _scan_group(self, order, key, kind, stamp_shape, xs, out, pre):
+    def _scan_group(self, order, key, kind, stamp_shape, xs, out, pre,
+                    convolve=True):
         window = self.window
         dlam = self.dlam
 
@@ -375,7 +441,8 @@ class SceneOperator:
                 xd, yd = dispersed_positions(order, x, y)
             else:
                 x, y, image, spec = row
-                binned = galaxy_stack(order, x, y, image, self.psf_spatial)
+                binned = galaxy_stack(order, x, y, image, self.psf_spatial,
+                                      convolve)
                 xd, yd = dispersed_positions(order, x, y)
             out = _deposit_one(order, binned, stamp_shape, xd, yd, spec, out,
                                window, dlam, self.chunk_size, self.deposit)
@@ -392,6 +459,9 @@ class SceneOperator:
         [n_src, 2], galaxy images, or Sérsic parameters [n_gal, 4] rendered
         in the warped frame (all force on-the-fly stacks)."""
         use_pre = self.precompute if use_pre is None else use_pre
+        # Only the operator's own images may carry a PSF; Sérsic images
+        # (rendered here, or passed in by model_fn's splat path) do not.
+        convolve = self.convolve_galaxies or galaxy_images is not None
         if galaxy_images is None:
             galaxy_images = consts["galaxy_images"]
         spec = self.spectra(theta)
@@ -403,7 +473,7 @@ class SceneOperator:
             gxy = gxy + dxy[self.n_star:]
         for k in self.order_keys:
             order = self._order(k, consts["orders"][k])
-            st_shape, gal_shape = self._stamp_shapes(k)
+            st_shape, _ = self._stamp_shapes(k)
             if self.n_star:
                 if use_pre:
                     b, xd, yd = consts["pre"][k]["star"]
@@ -414,16 +484,19 @@ class SceneOperator:
                                        use_pre)
             if self.n_gal:
                 kind = "gal"
+                conv = convolve
                 if use_pre:
                     b, xd, yd = consts["pre"][k]["gal"]
                     xs = (b, xd, yd, g_spec)
                 elif sersic_params is not None:
                     xs = (gxy[:, 0], gxy[:, 1], sersic_params, g_spec)
                     kind = "gal_sersic"
+                    conv = True
                 else:
                     xs = (gxy[:, 0], gxy[:, 1], galaxy_images, g_spec)
+                _, gal_shape = self._stamp_shapes(k, conv)
                 out = self._scan_group(order, k, kind, gal_shape, xs, out,
-                                       use_pre)
+                                       use_pre, conv)
         return out
 
     def _forward_impl(self, consts, theta):
@@ -461,6 +534,95 @@ class SceneOperator:
         if self.deposit == "floor":
             raise ValueError("deposit='floor' has zero position gradients; "
                              "use 'interp' or 'cubic' for render/model_fn")
+
+    # -- explicit sparse columns ---------------------------------------------
+
+    def _source_windows(self, k, xy, stamp_shape):
+        """Per-source window origins (0-indexed y0, x0) and one window shape
+        covering every source's lit trace in order ``k`` plus its stamp."""
+        order = self._order(k, (self.orders[k].arrays, self.orders[k].sens,
+                                self.orders[k].wl_deposit))
+        f = jax.jit(jax.vmap(lambda p: dispersed_positions(order, p[0], p[1])))
+        xd, yd = (np.asarray(a, np.float64) for a in f(jnp.asarray(xy, jnp.float32)))
+        sens = np.asarray(order.sens)
+        sens_dep = np.interp(np.asarray(order.wl_deposit), np.asarray(self.wavelengths), sens)
+        lit = sens_dep > 0
+        if not lit.any():
+            lit = np.ones_like(lit)
+        os_ = int(_payloads(order)[0]['oversample'])
+        half = (max(stamp_shape) // os_) // 2 + 3      # native px around a stamp centre
+        x_lo, x_hi = xd[:, lit].min(axis=1), xd[:, lit].max(axis=1)
+        y_lo, y_hi = yd[:, lit].min(axis=1), yd[:, lit].max(axis=1)
+        # FITS position p (1-indexed) is array index p - 1
+        x0 = np.floor(x_lo - 1).astype(int) - half
+        y0 = np.floor(y_lo - 1).astype(int) - half
+        # rounded up so that compiles are shared across scenes and exposures
+        r = COLUMN_WINDOW_ROUND
+        nx = -(-(int(np.max(np.ceil(x_hi - 1).astype(int) + half - x0)) + 1) // r) * r
+        ny = -(-(int(np.max(np.ceil(y_hi - 1).astype(int) + half - y0)) + 1) // r) * r
+        return y0, x0, (ny, nx)
+
+    def columns(self, threshold=0.0, batch=32):
+        """The operator as an explicit sparse matrix (:class:`Columns`).
+
+        Each source is rendered once per parameter (basis node, or
+        wavelength sample without a basis), summed over the operator's
+        orders, into its own window around its traces; only entries with
+        ``|value| > threshold * max|column|`` are kept (``threshold=0``:
+        every non-zero). The same stacks, positions and deposit as
+        :meth:`forward`, so ``A @ theta`` reproduces it (on the full SCA).
+        Positions are fixed: rebuild after changing them.
+
+        ``batch`` sources are rendered per call (memory ~ batch * n_par *
+        window size * 4 bytes per order); one compile per order and source
+        kind.
+        """
+        ny_sca, nx_sca = FULL_SCA[2], FULL_SCA[3]
+        rows_all, cols_all, vals_all = [], [], []
+        groups = []
+        if self.n_star:
+            groups.append(("star", np.arange(self.n_star), self.star_xy, None))
+        if self.n_gal:
+            if self.galaxy_images is None:
+                raise ValueError("columns() needs galaxy_images")
+            groups.append(("gal", self.n_star + np.arange(self.n_gal), self.galaxy_xy,
+                           self.galaxy_images))
+        for k in self.order_keys:
+            c = self._consts["orders"][k]
+            for kind, src, xy, images in groups:
+                _, gal_shape = self._stamp_shapes(k, self.convolve_galaxies)
+                stamp_shape = self._stamp_shapes(k)[0] if kind == "star" else gal_shape
+                y0, x0, shape = self._source_windows(k, np.asarray(xy), stamp_shape)
+                o = self.orders[k]
+                fn = functools.partial(
+                    _columns_batch, static=o.static, rebin=o.rebin, kind=kind,
+                    stamp_shape=stamp_shape, shape=shape, convolve=self.convolve_galaxies,
+                    dlam=self.dlam, chunk=self.chunk_size, deposit=self.deposit,
+                    psf_spatial=self.psf_spatial)
+                unit = self.spectra(jnp.eye(self.n_par, dtype=jnp.float32))   # [n_par, N_wl]
+                n = len(src)
+                for start in range(0, n, batch):
+                    idx = np.arange(start, min(start + batch, n))
+                    pad = np.concatenate([idx, np.full(batch - len(idx), idx[-1])])
+                    xs = jnp.asarray(np.asarray(xy)[pad], jnp.float32)
+                    rows = (xs[:, 0], xs[:, 1]) if kind == "star" else \
+                        (xs[:, 0], xs[:, 1], jnp.asarray(images)[pad])
+                    origins = jnp.asarray(np.stack([y0[pad], x0[pad]], 1), jnp.int32)
+                    win = np.asarray(fn(c, unit, rows, origins))[:len(idx)]   # [b, n_par, ny, nx]
+                    for b, i in enumerate(idx):
+                        w = win[b]
+                        peak = np.abs(w).reshape(self.n_par, -1).max(axis=1)
+                        keep = np.abs(w) > (threshold * peak)[:, None, None]
+                        par, iy, ix = np.nonzero(keep)
+                        gy, gx = iy + y0[i], ix + x0[i]
+                        on = (gy >= 0) & (gy < ny_sca) & (gx >= 0) & (gx < nx_sca)
+                        rows_all.append((gy[on] * nx_sca + gx[on]).astype(np.int32))
+                        cols_all.append((src[i] * self.n_par + par[on]).astype(np.int32))
+                        vals_all.append(w[par[on], iy[on], ix[on]].astype(np.float32))
+        cat = lambda a, t: np.concatenate(a) if a else np.zeros(0, t)
+        return Columns(cat(rows_all, np.int32), cat(cols_all, np.int32),
+                       cat(vals_all, np.float32),
+                       (ny_sca * nx_sca, self.n_sources * self.n_par))
 
     def render(self, theta, dxy):
         """Model with per-source position offsets dxy [n_src, 2] (px);
@@ -541,6 +703,10 @@ def sky_dxy(ref, payload, d_xi=0.0, d_eta=0.0, d_ra=0.0, d_dec=0.0,
         x1, y1 = optical_model_jax.fpa_to_sca(payload, ref["xfpa0"] + dx,
                                               ref["yfpa0"] + dy)
         return jnp.stack([x1 - x0, y1 - y0], axis=-1)
+    if "xscau0" in ref:
+        cx, cy = optical_model_jax._distort_change(
+            payload, ref["xscau0"], ref["yscau0"], -k * dx, k * dy)
+        return jnp.stack([cx, cy], axis=-1)
     return jnp.stack([-k * dx, k * dy], axis=-1)
 
 def auto_window(orders, xy, margin=40):

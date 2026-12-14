@@ -256,13 +256,13 @@ def galaxy_trace_geometry(optical_payload, x0, y0, grid_wl):
 
 
 def prepare_galaxy_images(optical_payload, psf_payload, image, x0, y0, dx, dy,
-                          geometry=None, psf_spatial="linear"):
+                          geometry=None, psf_spatial="linear", convolve=True):
     """Prepare dispersed, PSF-convolved galaxy images at PSF grid wavelengths.
 
     For each PSF grid wavelength:
     1. Compute Jacobian and dispersed center position
     2. Warp galaxy shape through Jacobian
-    3. Convolve with wavelength-dependent PSF
+    3. Convolve with wavelength-dependent PSF (skipped with ``convolve=False``)
 
     Parameters
     ----------
@@ -282,12 +282,17 @@ def prepare_galaxy_images(optical_payload, psf_payload, image, x0, y0, dx, dy,
     psf_spatial : {"linear", "cubic"}, optional
         Spatial PSF interpolation (``psf_model.interpolate_psf_spatial``
         ``method``); ``"cubic"`` for C1 position gradients in fits.
+    convolve : bool, optional
+        Convolve with the grism PSF (default). ``False`` for images that
+        already contain a PSF, e.g. direct-image cutouts: convolving those
+        again would count the PSF twice. The warp is applied either way.
 
     Returns
     -------
     convolved : jnp.ndarray
         [N_wl, Conv_y, Conv_x] convolved galaxy images
-        where Conv = image_dim + PSF_dim - 1
+        where Conv = image_dim + PSF_dim - 1 (with ``convolve=False``, the
+        warped images, [N_wl, Ny, Nx])
     centers_x, centers_y : jnp.ndarray
         [N_wl] dispersed center positions in SCA coordinates
     wavelengths : jnp.ndarray
@@ -296,7 +301,7 @@ def prepare_galaxy_images(optical_payload, psf_payload, image, x0, y0, dx, dy,
     warp = lambda jacobians: jax.vmap(
         lambda jac: disperse_galaxy_shape(image, jac, dx, dy))(jacobians)
     return _warp_and_convolve(optical_payload, psf_payload, warp, x0, y0,
-                              geometry, psf_spatial)
+                              geometry, psf_spatial, convolve=convolve)
 
 
 def warped_sersic_images(sersic_params, jacobians, dx, dy, npix, subsample=1,
@@ -348,14 +353,10 @@ def prepare_sersic_galaxy_images(optical_payload, psf_payload, sersic_params,
 
 
 def _warp_and_convolve(optical_payload, psf_payload, warp, x0, y0, geometry,
-                       psf_spatial):
+                       psf_spatial, convolve=True):
     """Shared body: PSFs and trace geometry at the grid wavelengths,
-    ``warp(jacobians)`` -> [N_wl, Ny, Nx], then per-wavelength convolution."""
-    # Get PSFs at undispersed position for all grid wavelengths
-    psfs = psf_model.interpolate_psf_spatial(
-        psf_payload, x0, y0, method=psf_spatial
-    )  # [N_wl, PSF_y, PSF_x]
-
+    ``warp(jacobians)`` -> [N_wl, Ny, Nx], then per-wavelength convolution
+    (unless ``convolve`` is False)."""
     grid_wl = psf_payload['wavelengths']
 
     # Compute Jacobians and dispersed positions at all grid wavelengths
@@ -364,6 +365,13 @@ def _warp_and_convolve(optical_payload, psf_payload, warp, x0, y0, geometry,
     centers_x, centers_y, jacobians = geometry  # [N_wl], [N_wl], [N_wl, 2, 2]
 
     warped_images = warp(jacobians)  # [N_wl, Ny, Nx]
+    if not convolve:
+        return warped_images, centers_x, centers_y, grid_wl
+
+    # Get PSFs at undispersed position for all grid wavelengths
+    psfs = psf_model.interpolate_psf_spatial(
+        psf_payload, x0, y0, method=psf_spatial
+    )  # [N_wl, PSF_y, PSF_x]
 
     # Convolve each warped image with its PSF (batched over wavelength).
     convolved = fft_convolve_full(warped_images, psfs)

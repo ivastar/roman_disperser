@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Optical models with a per-SCA pixel distortion**
+(`detector_model.distortion`) now load and are applied everywhere.
+`RomanOpticalModel` / `RomanDetectorCoordinates` read forward and inverse
+distortion polynomials (or an affine map), and the JAX payload carries them:
+SCA pixel positions into and out of `trace_sca`, the SCA/FPA/MPA transforms,
+`get_sca_pos_f64`, `perturbed_sky_to_sca` and `linear_operator.sky_dxy` are
+in-flight (distorted) positions. Models without a distortion (v0.8) give
+identical results.
+
+### Added
+- `convolve_galaxies=False` on `linear_operator.SceneOperator` (and
+  `convolve=False` on `galaxy_disperser.prepare_galaxy_images` and
+  `linear_operator.galaxy_stack`): galaxy images that already contain a PSF,
+  such as direct-image cutouts, are warped by the trace Jacobian but not
+  convolved with the grism PSF again. About 4x faster per galaxy. Sérsic
+  galaxies rendered by `model_fn` are always convolved.
+- `optical_model_jax.l2_pointing(meta)`: the WFI_CEN pointing of an L2
+  exposure (`target_ra`, `target_dec`, `pa_aperture`), for `get_fpa_pos(...,
+  **l2_pointing(meta))`.
+- `focal_pa` keyword on `get_pa_rotation`, `get_fpa_pos_from_offsets`,
+  `get_fpa_pos`, `get_sca_pos_f64` and `make_sky_reference` (default
+  `FOCAL_PA_DEG = -60`, unchanged behaviour); `focal_pa=0` takes an aperture
+  PA.
+- `paths.optical_model_path(version=...)` accepts a delivery filename
+  (ending `.yaml`/`.yml`), for deliveries not named
+  `Roman_<element>_OpticalModel_v<X>.yaml`.
+
+### Changed
+- `RomanDetectorCoordinates.calculate_fpa_pos` is the gnomonic projection
+  (it was the flat-sky approximation) and takes `focal_pa` (default 0, an
+  aperture PA; the JAX functions default to `FOCAL_PA_DEG`).
+- The class-based model evaluates its polynomials with `polyval2d` and
+  returns the undistorted trace positions too (`trace_sca_undist_x/_y`);
+  `_eval_beam_coeff` evaluates the trace at any wavelengths.
+
+### Removed
+- `RomanOpticalModel(old_format=...)` and its code path.
+
 **PSF caches target STPSF 2.3.1 and runs need the exact file.** STPSF 2.3.1
 applies the field-dependent Zernikes before the WFI pupil inversion (STPSF
 #196; plain 2.3.0 applied them mirrored); the data package stays

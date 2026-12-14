@@ -11,14 +11,19 @@ This document describes the JAX functional implementation of the Roman Space Tel
 - **`fpa_to_mpa(payload, xfpa, yfpa)`**: FPA degrees → MPA (mm)
 - **`mpa_to_fpa(payload, xmpa, ympa)`**: MPA → FPA degrees
 
+### Per-SCA pixel distortion
+
+Optical models that carry `detector_model.distortion` map the pre-flight pixel grid of the model onto the in-flight one, per SCA. Two forms are read by `RomanDetectorCoordinates`: forward and inverse 2D polynomials in the normalised offsets `u = (x - crpix1)/naxis1`, `v = (y - crpix2)/naxis2` (`xdist_ij_coeff`, `ydist_ij_coeff`, `xdist_inv_ij_coeff`, `ydist_inv_ij_coeff`), or an affine map (`Aff_coeff`, `dpx_coeff`); a polynomial without its inverse is refused. `make_sca_payload` adds them to the payload (`dist`), and every SCA pixel position into and out of the functions above, `trace_sca` (both modes), `get_sca_pos_f64` and the `perturbed_sky_to_*` functions is an in-flight (distorted) position; the polynomials are evaluated on the undistorted grid in between. Models without a distortion (v0.8) are unchanged.
+
 ### Sky-to-FPA Coordinate Transforms
 
 These are standalone functions (no payload needed) for converting between sky coordinates and FPA:
 
-- **`get_pa_rotation(pa)`**: Return 2×2 rotation matrix for a given position angle (degrees). Converts on-sky PA to focal plane coordinate system. The focal-plane orientation constant is `FOCAL_PA_DEG = -60.0`; see the convention note in the docstring and the derivation in `docs/reference/tangent_plane_derivation.ipynb`.
+- **`get_pa_rotation(pa, focal_pa=FOCAL_PA_DEG)`**: Return 2×2 rotation matrix for a given position angle (degrees). Converts on-sky PA to focal plane coordinate system; the focal plane is oriented at `pa + focal_pa` on the sky. The default `FOCAL_PA_DEG = -60.0` converts a V3 position angle *approximately* (WFI_CEN's `V3IdlYAngle` is -60.141° in the SIAF, and the V3 PA varies across the field); pass `focal_pa=0` with WFI_CEN's own aperture PA. See the convention note in the docstring and the derivation in `docs/reference/tangent_plane_derivation.ipynb`. `get_fpa_pos_from_offsets`, `get_fpa_pos`, `get_sca_pos_f64` and `make_sky_reference` take the same `focal_pa` keyword.
 - **`sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)`**: Gnomonic (TAN) projection of sky coordinates onto the tangent plane at the pointing, on the host in float64 NumPy — a verbatim transcription of the derivation notebook, pinned bit-exact by test. Returns (ξ East, η North) in degrees. Periodic in RA by construction (no meridian wrap handling needed). Raises `TypeError` on float32 input (the precision is already lost by then). See the precision convention in the module docstring.
 - **`get_fpa_pos_from_offsets(dx, dy, pointing_pa)`**: Rotate tangent-plane offsets into FPA coordinates. The JAX, jit-compilable half of the transform.
-- **`get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa)`**: Convert sky coordinates (RA, Dec) to FPA position (degrees) given telescope pointing and PA. Composes the two functions above; **not jit-compilable** (the float64 differencing is host NumPy — jit `get_fpa_pos_from_offsets` instead). Pass float64 host arrays for (ra, dec), never `jnp.array(...)`.
+- **`get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa, focal_pa=FOCAL_PA_DEG)`**: Convert sky coordinates (RA, Dec) to FPA position (degrees) given telescope pointing and PA. Composes the two functions above; **not jit-compilable** (the float64 differencing is host NumPy — jit `get_fpa_pos_from_offsets` instead). Pass float64 host arrays for (ra, dec), never `jnp.array(...)`.
+- **`l2_pointing(meta)`**: The WFI_CEN pointing of an L2 exposure (`meta.pointing.target_ra`, `target_dec`, `pa_aperture`, after checking `target_aperture == 'WFI_CEN'`) as keyword arguments with `focal_pa=0`: `get_fpa_pos(ra, dec, **l2_pointing(model.meta))`. These are the SDP's values from the attitude and the SIAF, so no SIAF constants are needed here.
 
 ### Optical Model Functions
 
@@ -39,7 +44,7 @@ These are standalone functions (no payload needed) for converting between sky co
 
 ## Design Notes
 
-- **No legacy support**: The JAX implementation uses the modern code path only (not `old_format`)
+- **No legacy support**: the class-based model no longer has the `old_format` code path either (coefficients evaluated at MPA positions and offsets divided by the plate scale)
 - **JIT-compatible**: All functions use JAX operations for `jax.jit()` compilation, with one deliberate exception: `get_fpa_pos` (and `sky_to_tangent_offsets`) run on the host in float64 — jit `get_fpa_pos_from_offsets` instead
 - **Batch operations**: Vectorized to handle N points × M wavelengths efficiently
 - **Einstein summation**: Polynomial evaluation uses `jnp.einsum` for optimal performance

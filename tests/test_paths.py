@@ -40,6 +40,11 @@ class TestOpticalModelFilename:
         assert (paths.optical_model_filename(GRISM, "0.8")
                 == paths.optical_model_filename(GRISM, "v0.8"))
 
+    def test_filename_is_taken_as_is(self):
+        # deliveries not named Roman_<element>_OpticalModel_v<X>.yaml
+        name = "some_other_delivery.yaml"
+        assert paths.optical_model_filename(GRISM, name) == name
+
 
 class TestOpticalModelPath:
     def test_explicit_path_wins(self, tmp_path, monkeypatch):
@@ -92,6 +97,12 @@ class TestOpticalModelPath:
         assert "Roman_grism_OpticalModel_v0.9.yaml" in msg   # hinted...
         assert "not used" in msg                              # ...not adopted
         assert "hydrate" in msg
+
+    def test_version_given_as_filename(self, tmp_path, monkeypatch):
+        name = "some_other_delivery.yaml"
+        d = _make_data_dir(tmp_path, monkeypatch, files=[name],
+                           lock={"optical_model": "optical-model-v0.8"})
+        assert paths.optical_model_path(version=name) == d / name
 
     def test_no_lock_no_files_fails_with_guidance(self, tmp_path, monkeypatch):
         _make_data_dir(tmp_path, monkeypatch)

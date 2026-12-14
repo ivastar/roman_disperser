@@ -2,11 +2,13 @@
 JAX functional optical model utilities.
 
 Notes:
-- This JAX implementation follows the modern path of the class-based model
-    and does not implement the legacy `old_format` behavior. Specifically,
-    coefficients are evaluated in FPA space and offsets are not divided by
-    `plate_scale`. If `old_format` parity is needed, we can add a payload flag
-    and mirror the class’s alternate code path.
+- Trace coefficients are evaluated in FPA space and the offsets are in mm,
+    as in the class-based model.
+- Per-SCA pixel distortion: models that carry one (``detector_model.
+    distortion``) map the pre-flight pixel grid of the optical model onto
+    the in-flight one. SCA pixel positions in and out of every public
+    function here are in-flight (distorted) positions; the polynomials are
+    evaluated on the undistorted grid in between (see ``_distort``).
 - Function naming: the polynomial mapping of FPA→MPA coordinates is exposed
     as `get_mpa_coords` (renamed from `get_map_coords` for clarity).
 
@@ -177,7 +179,7 @@ def make_sca_payload(model, sca: int, order: str = "1"):
 
     xcen, ycen = model.coords.get_sca_center(sca=sca)
 
-    return {
+    payload = {
         "wl": {
             "transform": str(model.wl_transform).lower(),
             "reference": jnp.asarray(model.wl_reference, dtype=jnp.float32),
@@ -222,8 +224,94 @@ def make_sca_payload(model, sca: int, order: str = "1"):
             "pixel_scale": float(model.detmod["pixel_scale"]),
             "plate_scale": float(model.detmod["plate_scale"]),
             "xy_center": (float(xcen), float(ycen)),
+            "naxis1": int(model.detmod["naxis1"]),
+            "naxis2": int(model.detmod["naxis2"]),
         },
     }
+    dist = model.coords.distortion_coeffs(sca)
+    if dist is not None:
+        payload["dist"] = _dist_payload(dist)
+        # float64 host copy (lists, so the jit split drops them)
+        payload["host"]["dist"] = {k: tuple(c.tolist() for c in v)
+                                   for k, v in dist.items()}
+    return payload
+
+
+def _dist_payload(dist):
+    """float32 *correction* polynomials of a normalised distortion.
+
+    ``dist`` is ``{"fwd": (Cx, Cy), "inv": (Cx, Cy)}`` from
+    ``RomanDetectorCoordinates.distortion_coeffs``, with ``x' = crpix1 +
+    naxis1 * sum_ij Cx[i, j] u^i v^j``. The identity is taken out (``Cx[1, 0]
+    - 1``, ``Cy[0, 1] - 1``) so the distorted position is ``x + naxis1 *
+    sum_ij dX[i, j] u^i v^j``: a correction of a few px added to the
+    position, which keeps float32 rounding on the small term (see
+    ``_distort``).
+    """
+    out = {}
+    for name, (cx, cy) in dist.items():
+        dx = np.array(cx, np.float64)
+        dy = np.array(cy, np.float64)
+        dx[1, 0] -= 1.0
+        dy[0, 1] -= 1.0
+        tag = "fwd" if name == "fwd" else "inv"
+        out[f"{tag}_x"] = jnp.asarray(dx, jnp.float32)
+        out[f"{tag}_y"] = jnp.asarray(dy, jnp.float32)
+    return out
+
+
+def _normalised(payload, x, y):
+    det = payload["det"]
+    return ((x - det["crpix1"]) * (1.0 / det["naxis1"]),
+            (y - det["crpix2"]) * (1.0 / det["naxis2"]))
+
+
+def _distort(payload, x, y, inverse=False):
+    """Pre-flight -> in-flight SCA pixels (``inverse``: the reverse).
+
+    Identity for payloads without a distortion. Jittable and
+    differentiable; the payload's ``dist`` entry is part of its array
+    pytree, so whether a distortion is applied is fixed per compile.
+    """
+    if "dist" not in payload:
+        return x, y
+    d = payload["dist"]
+    cx, cy = (d["inv_x"], d["inv_y"]) if inverse else (d["fwd_x"], d["fwd_y"])
+    u, v = _normalised(payload, x, y)
+    det = payload["det"]
+    return x + det["naxis1"] * _poly2(cx, u, v), y + det["naxis2"] * _poly2(cy, u, v)
+
+
+def _distort_change(payload, x0, y0, dx, dy):
+    """``D(x0 + dx) - D(x0)`` for undistorted ``x0`` and a change ``dx``.
+
+    The correction polynomial is evaluated at both points and differenced,
+    so the result keeps the precision of a change (no absolute pixel
+    position is rounded in float32). Identity without a distortion.
+    """
+    if "dist" not in payload:
+        return dx, dy
+    d = payload["dist"]
+    det = payload["det"]
+    u0, v0 = _normalised(payload, x0, y0)
+    du, dv = dx * (1.0 / det["naxis1"]), dy * (1.0 / det["naxis2"])
+    cx, cy = d["fwd_x"], d["fwd_y"]
+    ex = _poly2(cx, u0 + du, v0 + dv) - _poly2(cx, u0, v0)
+    ey = _poly2(cy, u0 + du, v0 + dv) - _poly2(cy, u0, v0)
+    return dx + det["naxis1"] * ex, dy + det["naxis2"] * ey
+
+
+def _distort_f64(host, x, y):
+    """float64 NumPy forward distortion with the payload's ``host``
+    constants (identity without a distortion)."""
+    if "dist" not in host:
+        return x, y
+    cx, cy = (np.asarray(c, np.float64) for c in host["dist"]["fwd"])
+    n1, n2 = host["naxis1"], host["naxis2"]
+    u = (np.asarray(x, np.float64) - host["crpix1"]) / n1
+    v = (np.asarray(y, np.float64) - host["crpix2"]) / n2
+    return (host["crpix1"] + n1 * np.polynomial.polynomial.polyval2d(u, v, cx),
+            host["crpix2"] + n2 * np.polynomial.polynomial.polyval2d(u, v, cy))
 
 
 # -------- SCA-local trace (precision) --------
@@ -339,6 +427,10 @@ def trace_sca(payload, xsca, ysca, wavelength, mode=None):
     ``mode="legacy"`` (or ``ROMAN_DISPERSER_POSITIONS=legacy``, read at trace
     time) selects the original chain; payloads without a ``local`` entry
     always use it.
+
+    ``xsca, ysca`` and the result are in-flight (distorted) pixel positions
+    when the payload carries a distortion; the local polynomials are
+    evaluated on the undistorted grid in between.
     """
     if position_mode(mode) == "legacy" or "local" not in payload:
         xs, ys, wl = jnp.broadcast_arrays(jnp.asarray(xsca), jnp.asarray(ysca),
@@ -351,6 +443,7 @@ def trace_sca(payload, xsca, ysca, wavelength, mode=None):
     loc = payload["local"]
     det = payload["det"]
     c1, c2 = det["crpix1"], det["crpix2"]
+    xsca, ysca = _distort(payload, xsca, ysca, inverse=True)
     u = (c1 - xsca) * (1.0 / LOCAL_SCALE)
     v = (ysca - c2) * (1.0 / LOCAL_SCALE)
     wl_ref = payload["wl"]["reference"]
@@ -371,7 +464,8 @@ def trace_sca(payload, xsca, ysca, wavelength, mode=None):
     ps = det["plate_scale"]
     xo = c1 - (_poly2(loc["X"], u, v) + delx * ps)
     yo = c2 + (_poly2(loc["Y"], u, v) + dely * ps)
-    return jnp.broadcast_arrays(xo, yo)
+    xo, yo = jnp.broadcast_arrays(xo, yo)
+    return _distort(payload, xo, yo)
 
 
 # -------- coordinate transforms --------
@@ -390,6 +484,7 @@ def sca_to_mpa(payload, xsca, ysca):
     Returns:
         xmpa, ympa: position in mm
     """
+    xsca, ysca = _distort(payload, xsca, ysca, inverse=True)
     crpix1 = payload["det"]["crpix1"]
     crpix2 = payload["det"]["crpix2"]
     plate_scale = payload["det"]["plate_scale"]
@@ -434,7 +529,7 @@ def mpa_to_sca(payload, xmpa, ympa):
     xsca = -xrot + crpix1
     ysca = yrot + crpix2
     
-    return xsca, ysca
+    return _distort(payload, xsca, ysca)
 
 
 def sca_to_fpa(payload, xsca, ysca):
@@ -448,6 +543,7 @@ def sca_to_fpa(payload, xsca, ysca):
     Returns:
         xfpa, yfpa: position in degrees
     """
+    xsca, ysca = _distort(payload, xsca, ysca, inverse=True)
     crpix1 = payload["det"]["crpix1"]
     crpix2 = payload["det"]["crpix2"]
     plate_scale = payload["det"]["plate_scale"]
@@ -486,7 +582,7 @@ def fpa_to_sca(payload, xfpa, yfpa):
     xsca = -dx + crpix1
     ysca = dy + crpix2
     
-    return xsca, ysca
+    return _distort(payload, xsca, ysca)
 
 
 def mpa_to_fpa(payload, xmpa, ympa):
@@ -529,13 +625,15 @@ def fpa_to_mpa(payload, xfpa, yfpa):
     return xmpa, ympa
 
 
-# Fixed orientation of the FPA coordinate system relative to the telescope,
-# in degrees East of North. An instrument constant, not a tunable: the total
-# on-sky orientation of the focal plane is (pointing PA + FOCAL_PA_DEG).
+# Default orientation of the FPA coordinate system relative to the pointing
+# PA, in degrees East of North: the total on-sky orientation of the focal
+# plane is (pointing PA + focal_pa). -60 converts a V3 position angle
+# approximately (the exact angle is the WFI_CEN aperture's V3IdlYAngle);
+# pass focal_pa=0 with the aperture's own PA, e.g. from `l2_pointing`.
 FOCAL_PA_DEG = -60.0
 
 
-def get_pa_rotation(pa):
+def get_pa_rotation(pa, focal_pa=FOCAL_PA_DEG):
     """Return 2x2 rotation matrix for a given position angle (JAX version).
 
     Convention note (this construction confuses everyone, including its
@@ -554,11 +652,13 @@ def get_pa_rotation(pa):
 
     Args:
         pa: position angle in degrees, East of North (scalar)
+        focal_pa: orientation of the FPA relative to ``pa`` in degrees
+            (default ``FOCAL_PA_DEG``; 0 for an aperture PA)
 
     Returns:
         2x2 rotation matrix (JAX array)
     """
-    theta = jnp.deg2rad(pa + 180 + FOCAL_PA_DEG)
+    theta = jnp.deg2rad(pa + 180 + focal_pa)
     return jnp.array([
         [jnp.cos(theta), -jnp.sin(theta)],
         [jnp.sin(theta),  jnp.cos(theta)],
@@ -669,7 +769,7 @@ def sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec):
     return np.rad2deg(xi), np.rad2deg(eta)
 
 
-def get_fpa_pos_from_offsets(dx, dy, pointing_pa):
+def get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=FOCAL_PA_DEG):
     """Rotate tangent-plane offsets into FPA coordinates (JAX, jittable).
 
     This is the JAX half of the sky->FPA transform. Its inputs are already
@@ -680,12 +780,13 @@ def get_fpa_pos_from_offsets(dx, dy, pointing_pa):
     Args:
         dx, dy: tangent-plane offsets in degrees, from `sky_to_tangent_offsets`
         pointing_pa: position angle in degrees (scalar)
+        focal_pa: FPA orientation relative to ``pointing_pa`` (degrees)
 
     Returns:
         xfpa, yfpa: FPA coordinates in degrees
     """
     xy = jnp.stack([jnp.asarray(dx), jnp.asarray(dy)])  # [2, N]
-    rot_matrix = get_pa_rotation(pa=pointing_pa)
+    rot_matrix = get_pa_rotation(pa=pointing_pa, focal_pa=focal_pa)
     # precision='highest' is mandatory, not stylistic: without it XLA:GPU runs
     # this float32 dot as TF32 (10-bit mantissa) on Ampere and later, which
     # displaced every source in the 2026-07 SSC line-grid package by a median
@@ -703,7 +804,8 @@ def get_fpa_pos_from_offsets(dx, dy, pointing_pa):
     return xfpa, yfpa
 
 
-def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa):
+def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa,
+                focal_pa=FOCAL_PA_DEG):
     """Convert sky coordinates to FPA position.
 
     Thin composition of `sky_to_tangent_offsets` (host, float64) and
@@ -720,12 +822,62 @@ def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa):
         ra, dec: source coordinates in degrees (1D arrays)
         pointing_ra, pointing_dec: telescope pointing in degrees (scalars)
         pointing_pa: position angle in degrees (scalar)
+        focal_pa: FPA orientation relative to ``pointing_pa`` in degrees
+            (default ``FOCAL_PA_DEG``, for a V3 PA; 0 for the aperture PA
+            of :func:`l2_pointing`)
 
     Returns:
         xfpa, yfpa: FPA coordinates in degrees
     """
     dx, dy = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
-    return get_fpa_pos_from_offsets(dx, dy, pointing_pa)
+    return get_fpa_pos_from_offsets(dx, dy, pointing_pa, focal_pa=focal_pa)
+
+
+def l2_pointing(meta):
+    """WFI_CEN pointing of an L2 exposure, as keyword arguments.
+
+    Reads ``target_aperture``, ``target_ra``, ``target_dec`` and
+    ``pa_aperture`` from the L2 ``meta.pointing`` block: the pointing of the
+    WFI_CEN aperture and its own position angle, computed by the SDP from
+    the attitude and the SIAF. The optical model's FPA is centred on
+    WFI_CEN, so these go to :func:`get_fpa_pos` (and friends) with
+    ``focal_pa=0`` — no SIAF constants or the approximate
+    ``FOCAL_PA_DEG`` are needed::
+
+        xfpa, yfpa = get_fpa_pos(ra, dec, **l2_pointing(model.meta))
+
+    Args:
+        meta: an L2 datamodel, its ``meta``, its ``meta.pointing``, or a
+            mapping of the pointing keywords (nested under ``"pointing"``
+            or flat)
+
+    Returns:
+        dict with ``pointing_ra``, ``pointing_dec``, ``pointing_pa`` (deg)
+        and ``focal_pa`` (0.0)
+
+    Raises:
+        ValueError: if the exposure's target aperture is not WFI_CEN (its
+            pointing would not be the FPA origin).
+    """
+    pointing = meta
+    for get in (lambda m: m.meta.pointing, lambda m: m.pointing,
+                lambda m: m["pointing"]):
+        try:
+            pointing = get(meta)
+            break
+        except (AttributeError, KeyError, TypeError):
+            continue
+    aperture = str(pointing["target_aperture"])
+    if aperture != "WFI_CEN":
+        raise ValueError(
+            f"target_aperture is {aperture!r}, not 'WFI_CEN': its target "
+            f"pointing is not the optical model's FPA origin")
+    return {
+        "pointing_ra": float(pointing["target_ra"]),
+        "pointing_dec": float(pointing["target_dec"]),
+        "pointing_pa": float(pointing["pa_aperture"]),
+        "focal_pa": 0.0,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -733,7 +885,8 @@ def get_fpa_pos(ra, dec, pointing_ra, pointing_dec, pointing_pa):
 # ---------------------------------------------------------------------------
 
 
-def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload):
+def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload,
+                    focal_pa=FOCAL_PA_DEG):
     """Undispersed SCA position of sky sources, float64 on the host.
 
     The production driver used to compute this as ``fpa_to_sca`` of the
@@ -744,15 +897,18 @@ def get_sca_pos_f64(ra, dec, pointing_ra, pointing_dec, pointing_pa, payload):
     at the end (<= 1.2e-4 px).
 
     Returns:
-        xsca, ysca: float64 NumPy arrays (1-indexed FITS pixels)
+        xsca, ysca: float64 NumPy arrays (1-indexed FITS pixels; in-flight
+        positions when the payload carries a distortion)
     """
     xi, eta = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
-    theta = np.deg2rad(np.float64(pointing_pa) + 180.0 + FOCAL_PA_DEG)
+    theta = np.deg2rad(np.float64(pointing_pa) + 180.0 + focal_pa)
     c, s = np.cos(theta), np.sin(theta)
     xfpa = -(c * xi - s * eta)
     yfpa = -(s * xi + c * eta)
-    det = payload["host"] if "host" in payload else payload["det"]
-    return _fpa_to_sca_f64(det, xfpa, yfpa)
+    if "host" not in payload:
+        return _fpa_to_sca_f64(payload["det"], xfpa, yfpa)
+    xs, ys = _fpa_to_sca_f64(payload["host"], xfpa, yfpa)
+    return _distort_f64(payload["host"], xs, ys)
 
 
 # ---------------------------------------------------------------------------
@@ -780,7 +936,7 @@ def _fpa_to_sca_f64(det, xfpa, yfpa):
 
 
 def make_sky_reference(ra, dec, pointing_ra, pointing_dec, pointing_pa,
-                       payload=None):
+                       payload=None, focal_pa=FOCAL_PA_DEG):
     """Host float64 reference for the ``perturbed_sky_to_*`` functions.
 
     Runs the float64 tangent-plane differencing of
@@ -797,15 +953,18 @@ def make_sky_reference(ra, dec, pointing_ra, pointing_dec, pointing_pa,
         payload: optional :func:`make_sca_payload` result; adds the nominal
             SCA position (needed by :func:`perturbed_sky_to_sca` for its
             full accuracy)
+        focal_pa: FPA orientation relative to ``pointing_pa`` (degrees)
 
     Returns:
         dict of float32 JAX arrays: ``xi0``, ``eta0``, ``xfpa0``, ``yfpa0``
-        [N] (degrees), optionally ``xsca0``, ``ysca0`` [N] (pixels), and the
-        scalars ``sin_dec0``, ``cos_dec0``, ``cos_pa0``, ``sin_pa0``
+        [N] (degrees), optionally ``xsca0``, ``ysca0`` [N] (pixels; with a
+        distortion, the in-flight positions, plus the undistorted
+        ``xscau0``, ``yscau0``), and the scalars ``sin_dec0``,
+        ``cos_dec0``, ``cos_pa0``, ``sin_pa0``
     """
     xi, eta = sky_to_tangent_offsets(ra, dec, pointing_ra, pointing_dec)
     dec0 = np.deg2rad(np.float64(pointing_dec))
-    theta0 = np.deg2rad(np.float64(pointing_pa) + 180.0 + FOCAL_PA_DEG)
+    theta0 = np.deg2rad(np.float64(pointing_pa) + 180.0 + focal_pa)
     c, s = np.cos(theta0), np.sin(theta0)
     xfpa = -(c * xi - s * eta)
     yfpa = -(s * xi + c * eta)
@@ -818,6 +977,9 @@ def make_sky_reference(ra, dec, pointing_ra, pointing_dec, pointing_pa,
     }
     if payload is not None:
         xs, ys = _fpa_to_sca_f64(payload["det"], xfpa, yfpa)
+        if "dist" in payload:
+            ref["xscau0"], ref["yscau0"] = f32(xs), f32(ys)
+            xs, ys = _distort_f64(payload["host"], xs, ys)
         ref["xsca0"], ref["ysca0"] = f32(xs), f32(ys)
     return ref
 
@@ -950,7 +1112,10 @@ def perturbed_sky_to_sca(ref, payload, d_xi=0.0, d_eta=0.0, d_ra=0.0,
     xfpa, yfpa = ref["xfpa0"] + dx, ref["yfpa0"] + dy
     if "xsca0" in ref:
         k = jnp.float32(3600.0) / payload["det"]["pixel_scale"]
-        xsca, ysca = ref["xsca0"] - k * dx, ref["ysca0"] + k * dy
+        cx, cy = -k * dx, k * dy
+        if "xscau0" in ref:
+            cx, cy = _distort_change(payload, ref["xscau0"], ref["yscau0"], cx, cy)
+        xsca, ysca = ref["xsca0"] + cx, ref["ysca0"] + cy
     else:
         xsca, ysca = fpa_to_sca(payload, xfpa, yfpa)
     if wavelengths is None:

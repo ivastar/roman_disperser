@@ -92,9 +92,13 @@ def optical_model_filename(element, version):
     The upstream (IPAC/SSC) deliveries have so far followed
     ``Roman_<element>_OpticalModel_v<X>.yaml``; this template is the one
     naming assumption the resolver makes. ``version`` may be given with or
-    without the leading ``v`` (``"v0.8"`` or ``"0.8"``).
+    without the leading ``v`` (``"v0.8"`` or ``"0.8"``). Deliveries named
+    otherwise are given by their filename: a ``version`` ending in ``.yaml``
+    or ``.yml`` is returned as is.
     """
     v = str(version)
+    if v.endswith((".yaml", ".yml")):
+        return v
     if not v.startswith("v"):
         v = f"v{v}"
     return f"Roman_{element.name}_OpticalModel_{v}.yaml"

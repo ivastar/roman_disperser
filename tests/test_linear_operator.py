@@ -54,7 +54,7 @@ def setup():
 
 
 def _operator(setup, rebin=1, basis=None, precompute=True, checkpoint=False,
-              deposit="interp", window="auto"):
+              deposit="interp", window="auto", **kwargs):
     psf, opt, sens = setup
     orders = {"1": lo.make_order_setup(psf, opt, sens, WL, rebin=rebin)}
     xy = np.concatenate([STARS, GALS])
@@ -64,7 +64,7 @@ def _operator(setup, rebin=1, basis=None, precompute=True, checkpoint=False,
         orders, WL, DLAM, star_xy=STARS, galaxy_xy=GALS,
         galaxy_images=_galaxy_image()[None], window=window, basis=basis,
         flux_unit=1.0, precompute=precompute, checkpoint=checkpoint,
-        deposit=deposit)
+        deposit=deposit, **kwargs)
 
 
 def _rand(shape, seed):
@@ -236,3 +236,120 @@ def test_floor_position_gradient_is_zero(setup):
     g2 = jax.grad(lambda d: jnp.sum(A2.render_fn()(theta, d) * W))(
         jnp.zeros((A.n_sources, 2), jnp.float32))
     assert float(jnp.abs(g).max()) < 0.05 * float(jnp.abs(g2).max())
+
+
+# ---------------------------------------------------------------------------
+# Galaxy images that already contain a PSF (convolve_galaxies=False)
+# ---------------------------------------------------------------------------
+
+def test_prepare_galaxy_images_without_convolution_is_the_warp(setup):
+    psf, opt, _ = setup
+    image = _galaxy_image()
+    x, y = GALS[0]
+    d = 1.0 / psf['oversample']
+    warped, cx, cy, wl = galaxy_disperser.prepare_galaxy_images(
+        opt, psf, image, x, y, d, d, convolve=False)
+    _, _, jac = galaxy_disperser.galaxy_trace_geometry(opt, x, y, psf['wavelengths'])
+    expected = jax.vmap(lambda j: galaxy_disperser.disperse_galaxy_shape(image, j, d, d))(jac)
+    np.testing.assert_allclose(np.asarray(warped), np.asarray(expected), atol=1e-7)
+    assert warped.shape == (psf['wavelengths'].size,) + image.shape
+    # same geometry as the convolved path
+    _, cx_c, cy_c, wl_c = galaxy_disperser.prepare_galaxy_images(opt, psf, image, x, y, d, d)
+    np.testing.assert_allclose(np.asarray(cx), np.asarray(cx_c))
+    np.testing.assert_allclose(np.asarray(cy), np.asarray(cy_c))
+    np.testing.assert_allclose(np.asarray(wl), np.asarray(wl_c))
+
+
+def _galaxy_only(setup, **kwargs):
+    psf, opt, sens = setup
+    orders = {"1": lo.make_order_setup(psf, opt, sens, WL)}
+    window = lo.auto_window(orders, GALS, margin=20)
+    return lo.SceneOperator(orders, WL, DLAM, galaxy_xy=GALS,
+                            galaxy_images=_galaxy_image()[None], window=window,
+                            flux_unit=1.0, **kwargs)
+
+
+def test_unconvolved_galaxies_linear_adjoint_and_precompute(setup):
+    A = _operator(setup, convolve_galaxies=False)
+    x = _rand(A.theta_shape, 7)
+    y = _rand(A.shape, 8)
+    lhs = (np.asarray(A.forward(x), np.float64) * np.asarray(y, np.float64)).sum()
+    rhs = (np.asarray(x, np.float64) * np.asarray(A.transpose(y), np.float64)).sum()
+    assert abs(lhs - rhs) <= 1e-5 * abs(lhs)
+    ref = np.asarray(A.forward(x), np.float64)
+    b = np.asarray(_operator(setup, convolve_galaxies=False, precompute=False).forward(x), np.float64)
+    np.testing.assert_allclose(b, ref, atol=POS_ULP_ATOL * ref.max())
+
+
+def test_unconvolved_galaxy_keeps_flux_and_is_narrower(setup):
+    x = jnp.ones((1, N_WL), jnp.float32)
+    conv = np.asarray(_galaxy_only(setup).forward(x), np.float64)
+    bare = np.asarray(_galaxy_only(setup, convolve_galaxies=False).forward(x), np.float64)
+    np.testing.assert_allclose(bare.sum(), conv.sum(), rtol=2e-3)
+
+    def cross_width(im):
+        # median over rows of the second moment across the dispersion (x):
+        # per row, so the trace's tilt over the chip does not add to it
+        cols = np.arange(im.shape[1])
+        rows = im[im.sum(axis=1) > 0.2 * im.sum(axis=1).max()]
+        mu = (rows * cols).sum(axis=1) / rows.sum(axis=1)
+        var = (rows * (cols - mu[:, None]) ** 2).sum(axis=1) / rows.sum(axis=1)
+        return np.median(np.sqrt(var))
+
+    # mock PSF sigma 0.6-1.0 native px: convolving adds it in quadrature
+    assert cross_width(bare) < cross_width(conv) - 0.2
+
+
+def test_sersic_model_fn_ignores_convolve_galaxies(setup):
+    theta = _rand((3, N_WL), 9)
+    params = tuple(jnp.asarray([v], jnp.float32) for v in (3.0, 1.5, 0.7, 0.4))
+    kw = dict(precompute=False)
+    a = _operator(setup, **kw).model_fn()(theta, sersic_params=params)
+    b = _operator(setup, convolve_galaxies=False, **kw).model_fn()(theta, sersic_params=params)
+    np.testing.assert_allclose(np.asarray(b), np.asarray(a), atol=1e-6 * float(np.abs(a).max()))
+
+
+# ---------------------------------------------------------------------------
+# Explicit sparse columns
+# ---------------------------------------------------------------------------
+
+def _apply(cols, theta):
+    """A @ theta from the COO columns, as a full-SCA image."""
+    t = np.asarray(theta, np.float64).ravel()
+    img = np.bincount(cols.rows, weights=cols.vals * t[cols.cols], minlength=cols.shape[0])
+    return img.reshape(lo.FULL_SCA[2], lo.FULL_SCA[3])
+
+
+def _apply_t(cols, image):
+    """A^T @ image from the COO columns."""
+    return np.bincount(cols.cols, weights=cols.vals * np.asarray(image, np.float64).ravel()[cols.rows],
+                       minlength=cols.shape[1])
+
+
+@pytest.mark.parametrize("basis_dA,convolve", [(None, True), (600.0, True), (600.0, False)])
+def test_columns_reproduce_forward_and_transpose(setup, basis_dA, convolve):
+    basis = None if basis_dA is None else lo.LinearBasis(WL, basis_dA)
+    A = _operator(setup, basis=basis, window=None, convolve_galaxies=convolve, precompute=False)
+    cols = A.columns(batch=2)
+    assert cols.shape == (4088 * 4088, A.n_sources * A.n_par)
+    assert cols.rows.dtype == np.int32 and cols.vals.dtype == np.float32
+    theta = _rand(A.theta_shape, 11)
+    ref = np.asarray(A.forward(theta), np.float64)
+    img = _apply(cols, theta)
+    np.testing.assert_allclose(img, ref, atol=POS_ULP_ATOL * ref.max())
+    np.testing.assert_allclose(img.sum(), ref.sum(), rtol=1e-5)
+    y = np.zeros(A.shape, np.float32)
+    y0, x0 = 850, 950
+    y[y0:y0 + 120, x0:x0 + 120] = np.asarray(_rand((120, 120), 12))
+    ref_t = np.asarray(A.transpose(y), np.float64).ravel()
+    np.testing.assert_allclose(_apply_t(cols, y), ref_t, atol=POS_ULP_ATOL * np.abs(ref_t).max())
+
+
+def test_columns_threshold_drops_little_flux(setup):
+    A = _operator(setup, basis=lo.LinearBasis(WL, 600.0), window=None, precompute=False)
+    full = A.columns()
+    cut = A.columns(threshold=1e-3)
+    assert len(cut.vals) < len(full.vals)
+    per_col = lambda c: np.bincount(c.cols, weights=c.vals, minlength=c.shape[1])
+    lost = 1 - per_col(cut) / per_col(full)
+    assert np.nanmax(lost) < 0.02
