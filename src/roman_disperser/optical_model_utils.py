@@ -1,5 +1,10 @@
 """
 Utilities for Roman Optical Model
+
+Adapted from an earlier version of the GDPS optical model's utilities,
+https://github.com/RomanSpaceTelescope/GDPS_optical_model
+(roman_gdps_optical_model/optical_model_utils.py, by Vihang Mehta, SSC/IPAC);
+see docs/optical_model.md, "Provenance of the class-based model".
 """
 
 import warnings
@@ -15,8 +20,9 @@ class RomanDetectorCoordinates:
     """
     Helper class to handle all the coordinate transformations for WFI
 
-    ``distortion`` (optional, per SCA) maps the pre-flight pixel grid of the
-    optical model onto the in-flight one. Two forms are read:
+    ``chip_distortion`` (optional, per SCA; ``distortion`` is accepted as an
+    alias) maps the pre-flight pixel grid of the optical model onto the
+    in-flight one. Two forms are read:
 
     * ``xdist_ij_coeff``, ``ydist_ij_coeff`` (forward) and
       ``xdist_inv_ij_coeff``, ``ydist_inv_ij_coeff`` (inverse): 2D
@@ -42,6 +48,7 @@ class RomanDetectorCoordinates:
         pixel_scale,
         plate_scale,
         xy_centers,
+        chip_distortion=None,
         distortion=None,
     ):  # pylint: disable=too-many-positional-arguments
         ### Basic parameters
@@ -53,7 +60,11 @@ class RomanDetectorCoordinates:
         self.pixel_scale = pixel_scale
         self.plate_scale = plate_scale
         self.xy_centers = xy_centers
-        self.distortion = distortion
+        if chip_distortion is not None and distortion is not None:
+            raise ValueError("Give the SCA distortion as chip_distortion or "
+                             "distortion, not both")
+        self.distortion = (chip_distortion if chip_distortion is not None
+                           else distortion)
 
         if isinstance(self.xy_centers, dict):
             ### Convert the dictionary of (x,y) centers to a table
