@@ -22,7 +22,9 @@ class RomanDetectorCoordinates:
 
     ``chip_distortion`` (optional, per SCA; ``distortion`` is accepted as an
     alias) maps the pre-flight pixel grid of the optical model onto the
-    in-flight one. Two forms are read:
+    in-flight one, as in the ``detector_model`` block of the GDPS in-flight
+    optical model (https://github.com/RomanSpaceTelescope/GDPS_optical_model).
+    Two forms are read:
 
     * ``xdist_ij_coeff``, ``ydist_ij_coeff`` (forward) and
       ``xdist_inv_ij_coeff``, ``ydist_inv_ij_coeff`` (inverse): 2D
@@ -63,8 +65,9 @@ class RomanDetectorCoordinates:
         if chip_distortion is not None and distortion is not None:
             raise ValueError("Give the SCA distortion as chip_distortion or "
                              "distortion, not both")
-        self.distortion = (chip_distortion if chip_distortion is not None
-                           else distortion)
+        self.chip_distortion = (chip_distortion if chip_distortion is not None
+                                else distortion)
+        self.distortion = self.chip_distortion          # the older name
 
         if isinstance(self.xy_centers, dict):
             ### Convert the dictionary of (x,y) centers to a table
@@ -139,12 +142,15 @@ class RomanDetectorCoordinates:
         pointing_ra,
         pointing_dec,
         pointing_pa,
+        *,
         focal_pa=0,
+        va_scale_factor=1.0,
     ):  # pylint: disable=too-many-positional-arguments
         """Project (ra, dec) onto a tangent plane at a reference pointing.
 
         Uses the gnomonic (tangent-plane) projection with an optional
-        position-angle rotation and focal plane rotation.
+        position-angle rotation and focal plane rotation, divided by the
+        velocity-aberration scale.
 
         Parameters
         ----------
@@ -159,6 +165,10 @@ class RomanDetectorCoordinates:
             degrees, measured East of North relative to the telescope
             (default 0). When using the Roman WFI's pa_aperture, this is
             set to 0 degrees.
+        va_scale_factor : float, optional
+            Velocity-aberration scale ``k`` (``meta.velocity_aberration.
+            scale_factor``); the result is divided by it (default 1: no
+            aberration).
 
         Returns
         -------
@@ -172,7 +182,12 @@ class RomanDetectorCoordinates:
         default to ``focal_pa = FOCAL_PA_DEG = -60`` for pointings given as a
         V3 position angle; this method keeps the reader's default of 0.
         ``optical_model_jax.l2_pointing`` returns the WFI_CEN pointing of an
-        L2 file with ``focal_pa = 0``.
+        L2 file with ``focal_pa = 0`` and its ``va_scale_factor``.
+
+        With ``focal_pa = 0`` this is GDPS's ``calculate_fpa_pos``
+        (``calc_pointing.sky_to_field``). ``focal_pa`` and
+        ``va_scale_factor`` are keyword-only: GDPS passes the scale as the
+        sixth positional argument, which here would be ``focal_pa``.
         """
         # Convert everything to radians
         ra_rad = np.deg2rad(np.asarray(ra, dtype=float))
@@ -234,7 +249,9 @@ class RomanDetectorCoordinates:
         y_out = -sin_pa * xi + cos_pa * eta
 
         # Convert from radians to degrees
-        return np.rad2deg(x_out), np.rad2deg(y_out)
+        # Step 5: velocity aberration scales focal-plane angles by 1/k.
+        inv_k = 1.0 / va_scale_factor
+        return np.rad2deg(x_out) * inv_k, np.rad2deg(y_out) * inv_k
 
     def get_pa_rotation(self, pa):
         """
@@ -298,9 +315,10 @@ class RomanDetectorCoordinates:
         ``x' = crpix1 + naxis1 * polyval2d(u, v, Cx)`` and likewise y, see
         the class docstring.
         """
-        if self.distortion is None:
+        if self.chip_distortion is None:
             return None
-        spec = self.distortion.get(int(sca), self.distortion.get(str(sca)))
+        spec = self.chip_distortion.get(int(sca),
+                                        self.chip_distortion.get(str(sca)))
         if spec is None:
             warnings.warn(f"No distortion coefficients for SCA {sca}; "
                           f"its positions are not distorted.")

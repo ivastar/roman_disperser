@@ -8,42 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 **Optical models with a per-SCA pixel distortion**
-(`detector_model.distortion`) now load and are applied everywhere.
-`RomanOpticalModel` / `RomanDetectorCoordinates` read forward and inverse
-distortion polynomials (or an affine map), and the JAX payload carries them:
-SCA pixel positions into and out of `trace_sca`, the SCA/FPA/MPA transforms,
-`get_sca_pos_f64`, `perturbed_sky_to_sca` and `linear_operator.sky_dxy` are
-in-flight (distorted) positions. Models without a distortion (v0.8) give
-identical results.
-
-### Added
-- `convolve_galaxies=False` on `linear_operator.SceneOperator` (and
-  `convolve=False` on `galaxy_disperser.prepare_galaxy_images` and
-  `linear_operator.galaxy_stack`): galaxy images that already contain a PSF,
-  such as direct-image cutouts, are warped by the trace Jacobian but not
-  convolved with the grism PSF again. About 4x faster per galaxy. Sérsic
-  galaxies rendered by `model_fn` are always convolved.
-- `optical_model_jax.l2_pointing(meta)`: the WFI_CEN pointing of an L2
-  exposure (`target_ra`, `target_dec`, `pa_aperture`), for `get_fpa_pos(...,
-  **l2_pointing(meta))`.
-- `focal_pa` keyword on `get_pa_rotation`, `get_fpa_pos_from_offsets`,
-  `get_fpa_pos`, `get_sca_pos_f64` and `make_sky_reference` (default
-  `FOCAL_PA_DEG = -60`, unchanged behaviour); `focal_pa=0` takes an aperture
-  PA.
-- `paths.optical_model_path(version=...)` accepts a delivery filename
-  (ending `.yaml`/`.yml`), for deliveries not named
-  `Roman_<element>_OpticalModel_v<X>.yaml`.
-
-### Changed
-- `RomanDetectorCoordinates.calculate_fpa_pos` is the gnomonic projection
-  (it was the flat-sky approximation) and takes `focal_pa` (default 0, an
-  aperture PA; the JAX functions default to `FOCAL_PA_DEG`).
-- The class-based model evaluates its polynomials with `polyval2d` and
-  returns the undistorted trace positions too (`trace_sca_undist_x/_y`);
-  `_eval_beam_coeff` evaluates the trace at any wavelengths.
-
-### Removed
-- `RomanOpticalModel(old_format=...)` and its code path.
+(`detector_model.chip_distortion`, as in the in-flight model of
+[GDPS_optical_model](https://github.com/RomanSpaceTelescope/GDPS_optical_model);
+`detector_model.distortion` is read as an older name) now load and are
+applied everywhere. `RomanOpticalModel` / `RomanDetectorCoordinates` read
+forward and inverse distortion polynomials (or an affine map), and the JAX
+payload carries them: SCA pixel positions into and out of `trace_sca`, the
+SCA/FPA/MPA transforms, `get_sca_pos_f64`, `perturbed_sky_to_sca` and
+`linear_operator.sky_dxy` are in-flight (distorted) positions. Models without
+a distortion (v0.8) give identical results.
 
 **PSF caches target STPSF 2.3.1 and runs need the exact file.** STPSF 2.3.1
 applies the field-dependent Zernikes before the WFI pupil inversion (STPSF
@@ -167,6 +140,42 @@ are unaffected by this change.
   of the production path is unchanged. New `tests/test_recompiles.py`.
 
 ### Added
+- `optical_model_jax.l2_pointing(meta)`: the WFI_CEN pointing of an L2
+  exposure and its velocity-aberration scale, for
+  `get_fpa_pos(..., **l2_pointing(meta))`. Exposures that
+  targeted WFI_CEN give their `target_ra`, `target_dec` and `pa_aperture`;
+  others (e.g. `WFI03_FULL` in calibration programs) are computed from the
+  attitude (`ra_v1`, `dec_v1`, `pa_v3`) and the velocity-aberration scale
+  with `roman_gdps_optical_model.calc_pointing.wfi_cen_pointing`, an optional
+  dependency needed only for them
+  (`pip install git+https://github.com/RomanSpaceTelescope/GDPS_optical_model`).
+- `focal_pa` keyword on `get_pa_rotation`, `get_fpa_pos_from_offsets`,
+  `get_fpa_pos`, `get_sca_pos_f64` and `make_sky_reference` (default
+  `FOCAL_PA_DEG = -60`, unchanged behaviour); `focal_pa=0` takes an aperture
+  PA, such as `l2_pointing`'s.
+- `va_scale_factor` keyword on `get_fpa_pos_from_offsets`, `get_fpa_pos`,
+  `get_sca_pos_f64`, `make_sky_reference` (and so the `perturbed_sky_to_*`
+  functions and `linear_operator.sky_dxy`) and
+  `RomanDetectorCoordinates.calculate_fpa_pos`: FPA positions are divided by
+  the velocity-aberration scale k, as in the GDPS model
+  (`calc_pointing.sky_to_field`). Default 1, bit-identical to before; k - 1
+  reaches ~1e-4 for fields near the ecliptic, ~2 px at the field edge.
+- `SceneOperator.columns(threshold=0.0, batch=32)`: the operator as an
+  explicit sparse matrix (`linear_operator.Columns`, COO, float32), each
+  source rendered once per basis parameter into its own window around its
+  traces. `A @ theta` reproduces `forward` (and `A.T` `transpose`) on the
+  full SCA, for solvers that need the matrix. Batches are padded to `batch`
+  sources, so pass `batch=1` for a single source.
+- `convolve_galaxies=False` on `linear_operator.SceneOperator` (and
+  `convolve=False` on `galaxy_disperser.prepare_galaxy_images` and
+  `linear_operator.galaxy_stack`): galaxy images that already contain a PSF,
+  such as direct-image cutouts, are warped by the trace Jacobian but not
+  convolved with the grism PSF again. About 4x faster per galaxy. Sérsic
+  galaxies rendered by `model_fn` are always convolved.
+- `paths.optical_model_path(version=...)` and `optical_model_filename` accept
+  a delivery filename (ending `.yaml`/`.yml`), for deliveries not named
+  `Roman_<element>_OpticalModel_v<X>.yaml`, such as the GDPS in-flight model
+  (`roman_wfi_grism_optmodel_<date>.yaml`).
 - **FITS header cards that say what the products contain**, so ISIM is not
   mistaken for a full-noise image once it travels without romanisim.
   Primary header: `BKGINCL = F` (no sky/zodi background) and `DETEFF = F`
@@ -376,6 +385,14 @@ are unaffected by this change.
   checks the SED arrays in threads. Outputs are unchanged.
 
 ### Changed
+- `RomanDetectorCoordinates.calculate_fpa_pos` is the gnomonic projection
+  (it was the flat-sky approximation) and takes keyword-only `focal_pa`
+  (default 0, an aperture PA; the JAX functions default to `FOCAL_PA_DEG`)
+  and `va_scale_factor`; with `focal_pa=0` it is the GDPS model's
+  `calculate_fpa_pos`.
+- The class-based model evaluates its polynomials with `polyval2d` and
+  returns the undistorted trace positions too (`trace_sca_undist_x/_y`);
+  `_eval_beam_coeff` evaluates the trace at any wavelengths.
 - `benchmarks/bench_deposit.py`: the `default` star and galaxy rows now time
   the driver's production defaults (interp deposit, count rebinning
   40 / 4 / 2 A in orders 0 / 1 / 2, star PSF hoist); before, they still timed
@@ -494,6 +511,9 @@ are unaffected by this change.
   45-185 MB; run time and output are unchanged (bit-identical).
 - `.payload_args` of the factory dispersers is now
   `(arrays, static, chunk_size, deposit)`.
+
+### Removed
+- `RomanOpticalModel(old_format=...)` and its code path.
 
 ## [0.16.0] - 2026-10-27
 

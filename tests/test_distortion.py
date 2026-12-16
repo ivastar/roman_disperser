@@ -59,10 +59,10 @@ def _fit_inverse(cx, cy):
     return ix, iy
 
 
-def _write_model(tmp_path, distortion):
+def _write_model(tmp_path, distortion, key="chip_distortion"):
     with open(paths.optical_model_path(element="grism")) as f:
         config = yaml.safe_load(f)
-    config["roman"]["detector_model"]["distortion"] = distortion
+    config["roman"]["detector_model"][key] = distortion
     path = tmp_path / "model_with_distortion.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
@@ -140,6 +140,21 @@ class TestReader:
         np.testing.assert_allclose(xu, xs, atol=1e-4)
         np.testing.assert_allclose(yu, ys, atol=1e-4)
 
+    def test_older_key_is_read(self, tmp_path, model):
+        old = RomanOpticalModel(str(_write_model(
+            tmp_path, model.coords.chip_distortion, key="distortion")))
+        for a, b in zip(old.coords.distortion_coeffs(SCA)["fwd"],
+                        model.coords.distortion_coeffs(SCA)["fwd"]):
+            np.testing.assert_array_equal(a, b)
+
+    def test_both_keys_are_refused(self, tmp_path, model):
+        path = _write_model(tmp_path, model.coords.chip_distortion)
+        config = yaml.safe_load(path.read_text())
+        config["roman"]["detector_model"]["distortion"] = model.coords.chip_distortion
+        path.write_text(yaml.safe_dump(config))
+        with pytest.raises(ValueError, match="not both"):
+            RomanOpticalModel(str(path))
+
     def test_polynomial_without_inverse_is_refused(self, tmp_path):
         cx, cy = _forward(SCA)
         with pytest.raises(ValueError, match="without its inverse"):
@@ -148,7 +163,7 @@ class TestReader:
                                  "ydist_ij_coeff": cy.tolist()}})))
 
     def test_affine_is_the_documented_map(self, affine_model):
-        spec = affine_model.coords.distortion[SCA]
+        spec = affine_model.coords.chip_distortion[SCA]
         aff, d_px = np.asarray(spec["Aff_coeff"]), np.asarray(spec["dpx_coeff"])
         c = affine_model.coords.crpix1
         xs, ys = _pixels()
@@ -286,25 +301,84 @@ class TestFocalPA:
 class TestL2Pointing:
     KEYS = dict(target_aperture="WFI_CEN", target_ra=150.0, target_dec=30.0, pa_aperture=40.0,
                 ra_v1=150.2, dec_v1=29.6, pa_v3=100.1)
-    EXPECTED = dict(pointing_ra=150.0, pointing_dec=30.0, pointing_pa=40.0, focal_pa=0.0)
+    EXPECTED = dict(pointing_ra=150.0, pointing_dec=30.0, pointing_pa=40.0, focal_pa=0.0,
+                    va_scale_factor=1.0)
 
     def test_from_nested_and_flat_mappings(self):
-        assert omj.l2_pointing({"pointing": self.KEYS}) == self.EXPECTED
-        assert omj.l2_pointing(self.KEYS) == self.EXPECTED
+        assert omj.l2_pointing({"pointing": self.KEYS}, va_scale_factor=1.0) == self.EXPECTED
+        assert omj.l2_pointing(self.KEYS, va_scale_factor=1.0) == self.EXPECTED
 
     def test_from_a_datamodel_like_object(self):
-        model = types.SimpleNamespace(meta=types.SimpleNamespace(pointing=self.KEYS))
+        model = types.SimpleNamespace(meta=types.SimpleNamespace(
+            pointing=self.KEYS, calibration_software_version="1.0.4"))
         assert omj.l2_pointing(model) == self.EXPECTED
         assert omj.l2_pointing(model.meta) == self.EXPECTED
 
-    def test_other_apertures_are_refused(self):
-        with pytest.raises(ValueError, match="WFI_CEN"):
-            omj.l2_pointing({**self.KEYS, "target_aperture": "WFI01_FULL"})
-
     def test_feeds_get_fpa_pos(self, plain_model):
         ra, dec = _sky(plain_model, pa=40.0, focal_pa=0.0)
-        p = omj.l2_pointing(self.KEYS)
+        p = omj.l2_pointing(self.KEYS, va_scale_factor=1.0)
         xj, yj = omj.get_fpa_pos(ra, dec, **p)
         xc, yc = plain_model.coords.calculate_fpa_pos(ra, dec, 150.0, 30.0, 40.0, focal_pa=0)
         np.testing.assert_allclose(np.asarray(xj), xc, atol=ATOL_FPA_DEG)
         np.testing.assert_allclose(np.asarray(yj), yc, atol=ATOL_FPA_DEG)
+
+
+class TestVelocityAberration:
+    """The FPA position is divided by the velocity-aberration scale k, as in
+    GDPS ``calc_pointing.sky_to_field``; k = 1 changes nothing."""
+    K = 1.0001                        # ~ the largest at Roman (v/c ~ 1e-4)
+
+    def test_class_matches_gdps(self, plain_model):
+        gdps = pytest.importorskip("roman_gdps_optical_model.calc_pointing")
+        ra, dec = _sky(plain_model, pa=40.0, focal_pa=0.0)
+        for k in (1.0, self.K):
+            xc, yc = plain_model.coords.calculate_fpa_pos(ra, dec, 150.0, 30.0, 40.0,
+                                                          va_scale_factor=k)
+            xg, yg = gdps.sky_to_field(ra, dec, 150.0, 30.0, 40.0, k)
+            np.testing.assert_allclose(xc, xg, atol=1e-12)
+            np.testing.assert_allclose(yc, yg, atol=1e-12)
+
+    def test_gdps_positional_call_is_refused(self, plain_model):
+        with pytest.raises(TypeError):
+            plain_model.coords.calculate_fpa_pos(150.0, 30.0, 150.0, 30.0, 40.0, self.K)
+
+    def test_jax_matches_class(self, plain_model):
+        ra, dec = _sky(plain_model, pa=40.0, focal_pa=0.0)
+        xj, yj = omj.get_fpa_pos(ra, dec, 150.0, 30.0, 40.0, focal_pa=0.0, va_scale_factor=self.K)
+        xc, yc = plain_model.coords.calculate_fpa_pos(ra, dec, 150.0, 30.0, 40.0,
+                                                      va_scale_factor=self.K)
+        np.testing.assert_allclose(np.asarray(xj), xc, atol=ATOL_FPA_DEG)
+        np.testing.assert_allclose(np.asarray(yj), yc, atol=ATOL_FPA_DEG)
+
+    def test_unit_scale_is_bit_identical(self, model):
+        payload = omj.make_sca_payload(model, sca=SCA, order="1")
+        ra, dec = _sky(model)
+        a = omj.get_sca_pos_f64(ra, dec, 150.0, 30.0, 40.0, payload)
+        b = omj.get_sca_pos_f64(ra, dec, 150.0, 30.0, 40.0, payload, va_scale_factor=1.0)
+        np.testing.assert_array_equal(a, b)
+        fa = omj.get_fpa_pos(ra, dec, 150.0, 30.0, 40.0)
+        fb = omj.get_fpa_pos(ra, dec, 150.0, 30.0, 40.0, va_scale_factor=1.0)
+        np.testing.assert_array_equal(np.asarray(fa), np.asarray(fb))
+
+    def test_sca_position_and_perturbations(self, model):
+        payload = omj.make_sca_payload(model, sca=SCA, order="1")
+        ra, dec = _sky(model, focal_pa=0.0)
+        kw = dict(focal_pa=0.0, va_scale_factor=self.K)
+        x0, y0 = omj.get_sca_pos_f64(ra, dec, 150.0, 30.0, 40.0, payload, **kw)
+        xf, yf = model.coords.calculate_fpa_pos(ra, dec, 150.0, 30.0, 40.0, **kw)
+        xc, yc = model.coords.convert_fpa_to_sca(xf, yf, sca=SCA)
+        np.testing.assert_allclose(x0, xc, atol=1e-6)
+        np.testing.assert_allclose(y0, yc, atol=1e-6)
+        xu, yu = omj.get_sca_pos_f64(ra, dec, 150.0, 30.0, 40.0, payload, focal_pa=0.0)
+        assert np.max(np.hypot(x0 - xu, y0 - yu)) > 0.5          # it matters at the field edge
+        ref = omj.make_sky_reference(ra, dec, 150.0, 30.0, 40.0, payload, **kw)
+        np.testing.assert_allclose(np.asarray(ref["xsca0"]), x0, atol=5e-4)
+        d = dict(d_ra=2e-3, d_dec=-1.5e-3, d_pa=0.05)
+        x1, y1 = omj.get_sca_pos_f64(ra, dec, 150.0 + d["d_ra"], 30.0 + d["d_dec"],
+                                     40.0 + d["d_pa"], payload, **kw)
+        xp, yp = omj.perturbed_sky_to_sca(ref, payload, **d)
+        np.testing.assert_allclose(np.asarray(xp), x1, atol=ATOL_PX)
+        np.testing.assert_allclose(np.asarray(yp), y1, atol=ATOL_PX)
+        dxy = np.asarray(sky_dxy(ref, payload, **d))
+        np.testing.assert_allclose(dxy[:, 0], x1 - x0, atol=ATOL_PX)
+        np.testing.assert_allclose(dxy[:, 1], y1 - y0, atol=ATOL_PX)
